@@ -1,0 +1,423 @@
+use std::io::{self, BufRead, Write};
+
+use serde_json::{Value, json};
+
+use sleepcraft_core::bus::{
+    CMD_BACKUP_SNAPSHOT, CMD_GET_DIGEST, CMD_GET_HYPNOGRAM, CMD_LIST_CYCLES, CMD_RUN_CYCLE,
+    CMD_SEED_DEMO, CMD_SKILL_READ, CMD_STATUS, Command, dispatch,
+};
+use sleepcraft_core::model::RunCycleInput;
+use sleepcraft_core::skills;
+use sleepcraft_core::store::SleepStore;
+
+pub const MCP_PROTOCOL_VERSION: &str = "2026-07-28";
+
+pub fn tools_list() -> Value {
+    json!([
+        {
+            "name": CMD_RUN_CYCLE,
+            "description": "Execute a 5-stage biological sleep cycle (N1Triage -> N2Spindles -> N3SlowWaveNrem -> RemDreaming -> AwakeningGate) with REM Taint Firewall.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["episodes"],
+                "properties": {
+                    "trigger_source": { "type": "string" },
+                    "episodes": { "type": "array", "items": { "type": "object" } }
+                }
+            }
+        },
+        {
+            "name": CMD_LIST_CYCLES,
+            "description": "List recent sleep cycles with before/after entropy and quarantined taint counts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "limit": { "type": "integer", "minimum": 1, "maximum": 200 } }
+            }
+        },
+        {
+            "name": CMD_GET_HYPNOGRAM,
+            "description": "Return per-stage hypnogram transitions and durations for a cycle_id.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["cycle_id"],
+                "properties": { "cycle_id": { "type": "string" } }
+            }
+        },
+        {
+            "name": CMD_GET_DIGEST,
+            "description": "List pending, approved, and rejected Morning Dream Digest consolidation proposals.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "limit": { "type": "integer", "minimum": 1, "maximum": 500 } }
+            }
+        },
+        {
+            "name": CMD_STATUS,
+            "description": "Return aggregate sleep cycle, proposal, and taint quarantine counts.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": CMD_BACKUP_SNAPSHOT,
+            "description": "Export an atomic SQLite VACUUM INTO snapshot safe for LifeboatCraft backup.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["dest_path"],
+                "properties": { "dest_path": { "type": "string" } }
+            }
+        },
+        {
+            "name": CMD_SEED_DEMO,
+            "description": "Idempotently seed a 02:00 AM Goliath demo sleep cycle with taint quarantine and REM insights.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": CMD_SKILL_READ,
+            "description": "List bundled SleepCraft skills or read a skill body.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "name": { "type": "string" } }
+            }
+        }
+    ])
+}
+
+pub fn call_tool(store: &mut SleepStore, name: &str, args: Value) -> Value {
+    match name {
+        CMD_RUN_CYCLE | "sleep.run_cycle" => match serde_json::from_value::<RunCycleInput>(args) {
+            Ok(inp) => dispatch(store, Command::RunCycle(inp)),
+            Err(e) => json!({ "error": format!("invalid sleep_run_cycle args: {e}") }),
+        },
+        CMD_LIST_CYCLES | "sleep.list_cycles" => {
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok());
+            dispatch(store, Command::ListCycles { limit })
+        }
+        CMD_GET_HYPNOGRAM | "sleep.get_hypnogram" => {
+            match args.get("cycle_id").and_then(Value::as_str) {
+                Some(id) => dispatch(
+                    store,
+                    Command::GetHypnogram {
+                        cycle_id: id.to_string(),
+                    },
+                ),
+                None => json!({ "error": "missing required argument: cycle_id" }),
+            }
+        }
+        CMD_GET_DIGEST | "sleep.get_digest" => {
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok());
+            dispatch(store, Command::GetDigest { limit })
+        }
+        CMD_STATUS | "sleep.status" => dispatch(store, Command::Status),
+        CMD_BACKUP_SNAPSHOT | "sleep.backup_snapshot" => {
+            match args.get("dest_path").and_then(Value::as_str) {
+                Some(p) => dispatch(
+                    store,
+                    Command::BackupSnapshot {
+                        dest_path: p.to_string(),
+                    },
+                ),
+                None => json!({ "error": "missing required argument: dest_path" }),
+            }
+        }
+        CMD_SEED_DEMO | "sleep.seed_demo" => dispatch(store, Command::SeedDemo),
+        CMD_SKILL_READ | "sleep.skill_read" => {
+            let name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            dispatch(store, Command::SkillRead { name })
+        }
+        "sleep_decide_proposal" | "sleep.decide_proposal" => json!({
+            "error": "access denied: sleep_decide_proposal is human-only (CLI/GUI) and blocked over MCP"
+        }),
+        other => json!({ "error": format!("unknown tool: {other}") }),
+    }
+}
+
+pub fn handle_jsonrpc_request(store: &mut SleepStore, req: &Value) -> Option<Value> {
+    let id = req.get("id").cloned();
+    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+    if id.is_none() && method.starts_with("notifications/") {
+        return None;
+    }
+
+    let id_val = id.unwrap_or(Value::Null);
+    let resp = match method {
+        "initialize" => json!({
+            "jsonrpc": "2.0",
+            "id": id_val,
+            "result": {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {
+                    "tools": {},
+                    "resources": { "listChanged": false }
+                },
+                "serverInfo": {
+                    "name": "sleepcraft-mcp",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }
+        }),
+        "ping" => json!({ "jsonrpc": "2.0", "id": id_val, "result": {} }),
+        "resources/list" => {
+            let list: Vec<Value> = skills::list_skills()
+                .into_iter()
+                .map(|s| {
+                    json!({
+                        "uri": s.uri,
+                        "name": s.name,
+                        "description": s.description,
+                        "mimeType": s.mime_type
+                    })
+                })
+                .collect();
+            json!({
+                "jsonrpc": "2.0",
+                "id": id_val,
+                "result": { "resources": list }
+            })
+        }
+        "resources/read" => {
+            let uri = req
+                .pointer("/params/uri")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match skills::read_skill_by_uri(uri) {
+                Some(body) => json!({
+                    "jsonrpc": "2.0",
+                    "id": id_val,
+                    "result": {
+                        "contents": [{ "uri": uri, "mimeType": "text/markdown", "text": body }]
+                    }
+                }),
+                None => json!({
+                    "jsonrpc": "2.0",
+                    "id": id_val,
+                    "error": { "code": -32002, "message": format!("resource not found: {uri}") }
+                }),
+            }
+        }
+        "tools/list" => json!({
+            "jsonrpc": "2.0",
+            "id": id_val,
+            "result": { "tools": tools_list() }
+        }),
+        "tools/call" => {
+            let params = req.get("params").cloned().unwrap_or(Value::Null);
+            let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let payload = call_tool(store, tool_name, args);
+            let is_err = payload.get("error").is_some();
+            let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+            json!({
+                "jsonrpc": "2.0",
+                "id": id_val,
+                "result": {
+                    "content": [{ "type": "text", "text": text }],
+                    "isError": is_err
+                }
+            })
+        }
+        _ => json!({
+            "jsonrpc": "2.0",
+            "id": id_val,
+            "error": { "code": -32601, "message": format!("method not found: {method}") }
+        }),
+    };
+    Some(resp)
+}
+
+pub fn run_mcp_stdio(store: &mut SleepStore) -> io::Result<()> {
+    eprintln!(
+        "[sleepcraft-mcp] MCP {} stdio server ready",
+        MCP_PROTOCOL_VERSION
+    );
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+
+    for line_res in stdin.lock().lines() {
+        let line = line_res?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parsed: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                let err = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32700, "message": format!("parse error: {e}") }
+                });
+                writeln!(out, "{err}")?;
+                out.flush()?;
+                continue;
+            }
+        };
+        if let Some(resp) = handle_jsonrpc_request(store, &parsed) {
+            writeln!(out, "{resp}")?;
+            out.flush()?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mem_store() -> SleepStore {
+        SleepStore::open_in_memory()
+            .ok()
+            .unwrap_or_else(|| std::process::abort())
+    }
+
+    #[test]
+    fn mcp_handshake_tools_and_resources() {
+        let mut s = mem_store();
+        let init = handle_jsonrpc_request(
+            &mut s,
+            &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+        );
+        assert!(init.as_ref().is_some_and(|r| {
+            r.pointer("/result/protocolVersion").and_then(Value::as_str)
+                == Some(MCP_PROTOCOL_VERSION)
+        }));
+        let list = handle_jsonrpc_request(
+            &mut s,
+            &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+        );
+        let n = list
+            .as_ref()
+            .and_then(|r| r.pointer("/result/tools"))
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        assert_eq!(n, 8);
+
+        let res = handle_jsonrpc_request(
+            &mut s,
+            &json!({"jsonrpc":"2.0","id":3,"method":"resources/list"}),
+        );
+        assert!(res.as_ref().is_some_and(|r| {
+            r.pointer("/result/resources/0/uri").and_then(Value::as_str)
+                == Some("skill://sleepcraft-workflow/SKILL.md")
+        }));
+    }
+
+    #[test]
+    fn mcp_unknown_resource_returns_minus_32002() {
+        let mut s = mem_store();
+        let miss = handle_jsonrpc_request(
+            &mut s,
+            &json!({"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"skill://bad/SKILL.md"}}),
+        );
+        assert!(
+            miss.as_ref().is_some_and(|r| {
+                r.pointer("/error/code").and_then(Value::as_i64) == Some(-32002)
+            })
+        );
+    }
+
+    #[test]
+    fn mcp_blocks_autonomous_digest_self_approval() {
+        let mut s = mem_store();
+        let resp = handle_jsonrpc_request(
+            &mut s,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": { "name": "sleep_decide_proposal", "arguments": {} }
+            }),
+        );
+        assert!(resp.as_ref().is_some_and(|r| {
+            r.pointer("/result/isError").and_then(Value::as_bool) == Some(true)
+        }));
+    }
+
+    #[test]
+    fn mcp_seed_and_get_digest_work() {
+        let mut s = mem_store();
+        let _ = handle_jsonrpc_request(
+            &mut s,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": { "name": "sleep_seed_demo", "arguments": {} }
+            }),
+        );
+        let dig = handle_jsonrpc_request(
+            &mut s,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": { "name": "sleep.get_digest", "arguments": {} }
+            }),
+        );
+        let txt = dig
+            .as_ref()
+            .and_then(|r| r.pointer("/result/content/0/text"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert!(txt.contains("rem_insight"));
+    }
+
+    #[test]
+    fn mcp_notification_returns_none() {
+        let mut s = mem_store();
+        let resp = handle_jsonrpc_request(
+            &mut s,
+            &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        );
+        assert!(resp.is_none());
+    }
+
+    #[test]
+    fn mcp_skill_read_returns_body() {
+        let mut s = mem_store();
+        let resp = handle_jsonrpc_request(
+            &mut s,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": { "name": "sleep_skill_read", "arguments": { "name": "sleepcraft-workflow" } }
+            }),
+        );
+        let txt = resp
+            .as_ref()
+            .and_then(|r| r.pointer("/result/content/0/text"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert!(txt.contains("SleepCraft Workflow Skill"));
+    }
+
+    #[test]
+    fn mcp_unknown_tool_errors_cleanly() {
+        let mut s = mem_store();
+        let resp = handle_jsonrpc_request(
+            &mut s,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": { "name": "sleep_nonexistent", "arguments": {} }
+            }),
+        );
+        assert!(resp.as_ref().is_some_and(|r| {
+            r.pointer("/result/isError").and_then(Value::as_bool) == Some(true)
+        }));
+    }
+}
